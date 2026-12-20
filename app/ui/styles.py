@@ -111,6 +111,10 @@ section[data-testid="stSidebar"] hr {
     margin: 0.85rem 0 !important;
 }
 
+section[data-testid="stSidebar"] div[data-testid="stSpinner"] * {
+    color: #0F172A !important;
+}
+
 .hp-brand-box {
     display: flex;
     align-items: center;

@@ -55,9 +55,9 @@ def _build_catalog_from_df(clean_df: pd.DataFrame) -> Dict[str, Any]:
 
 def _train_runtime_bundle(save_path: Optional[Path] = MODEL_PATH) -> Dict[str, Any]:
     """
-    Self-healing fallback trainer for cloud deployments (e.g., cross-OS or
-    cross-version pickle mismatch on Linux). Trains strictly on the cleaned
-    Indian dataset using leak-free feature engineering.
+    Fast, low-memory, single-threaded fallback trainer for cloud containers
+    (avoids OpenMP thread hangs & OOM on 1-vCPU Streamlit Community Cloud).
+    Trains strictly on the cleaned Indian dataset using leak-free feature engineering.
     """
     from core.indian_features import IndianHousingFeatureEngineer, clean_indian_training_data
 
@@ -67,6 +67,7 @@ def _train_runtime_bundle(save_path: Optional[Path] = MODEL_PATH) -> Dict[str, A
         clean_df, _ = clean_indian_training_data(pd.read_csv(RAW_DATASET_PATH))
     else:
         raise FileNotFoundError("Indian housing dataset not found in dataset/ folder.")
+
     raw_feature_cols = [
         "POSTED_BY", "UNDER_CONSTRUCTION", "RERA", "BHK_NO.", "BHK_OR_RK",
         "SQUARE_FT", "READY_TO_MOVE", "RESALE", "ADDRESS", "LONGITUDE", "LATITUDE",
@@ -75,68 +76,44 @@ def _train_runtime_bundle(save_path: Optional[Path] = MODEL_PATH) -> Dict[str, A
     y = clean_df[TARGET_COL].values.astype(float)
     y_log = np.log1p(y)
 
-    fe = IndianHousingFeatureEngineer(n_neighbors=12, city_smooth=15.0, loc_smooth=10.0, te_folds=5)
+    fe = IndianHousingFeatureEngineer(n_neighbors=8, city_smooth=15.0, loc_smooth=10.0, te_folds=3)
     X_fe = fe.fit_transform(X, y)
 
-    models = []
-    try:
-        from xgboost import XGBRegressor
-        xgb = XGBRegressor(
-            n_estimators=550, learning_rate=0.04, max_depth=6,
-            subsample=0.8, colsample_bytree=0.65, min_child_weight=6,
-            reg_alpha=0.8, reg_lambda=3.0, random_state=42, n_jobs=-1,
-            tree_method="hist",
-        )
-        xgb.fit(X_fe, y_log)
-        models.append(("XGBoost", 0.56, xgb))
-    except Exception as exc:
-        logger.warning("XGBoost unavailable in runtime fallback: %s", exc)
+    import os
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
 
+    # Single-threaded HistGradientBoosting fallback is ultra-safe & fast on 1-vCPU Linux containers;
+    # prefer XGBoost (n_jobs=1) when fast & available.
+    model_name = "HistGradientBoosting (Cloud Fast Rebuild)"
     try:
-        from lightgbm import LGBMRegressor
-        lgb = LGBMRegressor(
-            n_estimators=550, learning_rate=0.04, num_leaves=48,
-            subsample=0.8, subsample_freq=1, colsample_bytree=0.65,
-            min_child_samples=22, reg_alpha=0.8, reg_lambda=3.0,
-            random_state=42, n_jobs=-1, verbose=-1,
-        )
-        lgb.fit(X_fe, y_log)
-        models.append(("LightGBM", 0.44, lgb))
-    except Exception as exc:
-        logger.warning("LightGBM unavailable in runtime fallback: %s", exc)
-
-    if not models:
         from sklearn.ensemble import HistGradientBoostingRegressor
-        hgb = HistGradientBoostingRegressor(
-            max_iter=500, learning_rate=0.04, max_leaf_nodes=48,
-            min_samples_leaf=20, l2_regularization=2.0, random_state=42,
+        model = HistGradientBoostingRegressor(
+            max_iter=180, learning_rate=0.07, max_leaf_nodes=31,
+            min_samples_leaf=22, l2_regularization=2.0, random_state=42,
         )
-        hgb.fit(X_fe, y_log)
-        models.append(("HistGradientBoosting", 1.0, hgb))
-
-    total_w = sum(w for _, w, _ in models)
-    models = [(n, w / total_w, m) for n, w, m in models]
-    model_label = (
-        f"Weighted Ensemble ({' + '.join(n for n, _, _ in models)})"
-        if len(models) > 1
-        else models[0][0]
-    )
+        model.fit(X_fe, y_log)
+    except Exception as exc:
+        logger.warning("HistGradientBoosting failed (%s); trying XGBoost.", exc)
+        from xgboost import XGBRegressor
+        model_name = "XGBoost (Cloud Fast Rebuild)"
+        model = XGBRegressor(
+            n_estimators=200, learning_rate=0.06, max_depth=6,
+            subsample=0.8, colsample_bytree=0.7, min_child_weight=8,
+            reg_alpha=0.8, reg_lambda=3.0, random_state=42,
+            n_jobs=1, tree_method="hist",
+        )
+        model.fit(X_fe, y_log)
 
     bundle = {
-        "type": "ensemble" if len(models) > 1 else "single",
-        "name": model_label,
+        "type": "single",
+        "name": model_name,
         "feature_engineer": fe,
-        "models": models if len(models) > 1 else None,
-        "model": models[0][2] if len(models) == 1 else None,
+        "model": model,
         "feature_names": fe.get_feature_names_out().tolist(),
         "catalog": _build_catalog_from_df(clean_df),
         "clip_min_lacs": 5.0,
         "clip_max_lacs": 2500.0,
     }
-    if bundle["type"] == "ensemble":
-        bundle.pop("model", None)
-    else:
-        bundle.pop("models", None)
 
     if save_path is not None:
         try:
@@ -156,6 +133,7 @@ def _raw_load_model(model_path: Path = MODEL_PATH, allow_rebuild: bool = True) -
             load_err = ModelLoadError("Invalid model artifact format.")
         except Exception as exc:
             load_err = exc
+            print(f"[HomePrice AI] Failed loading '{model_path.name}' ({type(exc).__name__}: {exc}). Rebuilding lightweight model...", flush=True)
             logger.warning("Failed loading '%s' (%s: %s). Will attempt self-healing rebuild.", model_path.name, type(exc).__name__, exc)
     else:
         load_err = FileNotFoundError(f"Model file '{model_path.name}' not found.")

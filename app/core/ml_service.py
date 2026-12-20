@@ -24,27 +24,161 @@ class ModelLoadError(Exception):
     """Raised when the trained Indian housing ML model cannot be loaded."""
 
 
-def _raw_load_model(model_path: Path = MODEL_PATH) -> Dict[str, Any]:
-    if not model_path.exists():
-        raise ModelLoadError(
-            f"Trained Indian housing model not found at '{model_path.name}'. "
-            "Run 'python train_indian_model.py' to train and generate it."
-        )
+def _build_catalog_from_df(clean_df: pd.DataFrame) -> Dict[str, Any]:
+    """Build genuine Indian city -> state/localities/coords catalog from cleaned listings."""
+    city_counts = clean_df["city"].value_counts()
+    supported_cities = city_counts[city_counts >= 25].index.tolist()
+    catalog: Dict[str, Any] = {}
+    for city in sorted(supported_cities):
+        sub = clean_df[clean_df["city"] == city]
+        state = str(sub["state"].mode().iat[0])
+        top_locs = sub["locality"].value_counts().head(40).index.tolist()
+        loc_coords = {}
+        for loc in top_locs:
+            lsub = sub[sub["locality"] == loc]
+            loc_coords[loc] = [
+                round(float(lsub["lat"].median()), 5),
+                round(float(lsub["lon"].median()), 5),
+            ]
+        catalog[city] = {
+            "state": state,
+            "count": int(len(sub)),
+            "median_price_lacs": round(float(sub[TARGET_COL].median()), 2),
+            "median_ppsqft": round(float(sub["price_per_sqft"].median()), 0),
+            "median_sqft": int(round(float(sub["SQUARE_FT"].median()))),
+            "lat": round(float(sub["lat"].median()), 5),
+            "lon": round(float(sub["lon"].median()), 5),
+            "localities": loc_coords,
+        }
+    return catalog
+
+
+def _train_runtime_bundle(save_path: Optional[Path] = MODEL_PATH) -> Dict[str, Any]:
+    """
+    Self-healing fallback trainer for cloud deployments (e.g., cross-OS or
+    cross-version pickle mismatch on Linux). Trains strictly on the cleaned
+    Indian dataset using leak-free feature engineering.
+    """
+    from core.indian_features import IndianHousingFeatureEngineer, clean_indian_training_data
+
+    if CLEAN_DATASET_PATH.exists():
+        clean_df = pd.read_csv(CLEAN_DATASET_PATH)
+    elif RAW_DATASET_PATH.exists():
+        clean_df, _ = clean_indian_training_data(pd.read_csv(RAW_DATASET_PATH))
+    else:
+        raise FileNotFoundError("Indian housing dataset not found in dataset/ folder.")
+    raw_feature_cols = [
+        "POSTED_BY", "UNDER_CONSTRUCTION", "RERA", "BHK_NO.", "BHK_OR_RK",
+        "SQUARE_FT", "READY_TO_MOVE", "RESALE", "ADDRESS", "LONGITUDE", "LATITUDE",
+    ]
+    X = clean_df[raw_feature_cols].copy()
+    y = clean_df[TARGET_COL].values.astype(float)
+    y_log = np.log1p(y)
+
+    fe = IndianHousingFeatureEngineer(n_neighbors=12, city_smooth=15.0, loc_smooth=10.0, te_folds=5)
+    X_fe = fe.fit_transform(X, y)
+
+    models = []
     try:
-        bundle = joblib.load(model_path)
-        if not isinstance(bundle, dict) or "feature_engineer" not in bundle:
-            raise ModelLoadError("Invalid model artifact format.")
-        return bundle
-    except ModelLoadError:
-        raise
+        from xgboost import XGBRegressor
+        xgb = XGBRegressor(
+            n_estimators=550, learning_rate=0.04, max_depth=6,
+            subsample=0.8, colsample_bytree=0.65, min_child_weight=6,
+            reg_alpha=0.8, reg_lambda=3.0, random_state=42, n_jobs=-1,
+            tree_method="hist",
+        )
+        xgb.fit(X_fe, y_log)
+        models.append(("XGBoost", 0.56, xgb))
     except Exception as exc:
-        logger.exception("Failed loading Indian ML model: %s", exc)
-        raise ModelLoadError("Unable to load the trained Indian housing model.") from exc
+        logger.warning("XGBoost unavailable in runtime fallback: %s", exc)
+
+    try:
+        from lightgbm import LGBMRegressor
+        lgb = LGBMRegressor(
+            n_estimators=550, learning_rate=0.04, num_leaves=48,
+            subsample=0.8, subsample_freq=1, colsample_bytree=0.65,
+            min_child_samples=22, reg_alpha=0.8, reg_lambda=3.0,
+            random_state=42, n_jobs=-1, verbose=-1,
+        )
+        lgb.fit(X_fe, y_log)
+        models.append(("LightGBM", 0.44, lgb))
+    except Exception as exc:
+        logger.warning("LightGBM unavailable in runtime fallback: %s", exc)
+
+    if not models:
+        from sklearn.ensemble import HistGradientBoostingRegressor
+        hgb = HistGradientBoostingRegressor(
+            max_iter=500, learning_rate=0.04, max_leaf_nodes=48,
+            min_samples_leaf=20, l2_regularization=2.0, random_state=42,
+        )
+        hgb.fit(X_fe, y_log)
+        models.append(("HistGradientBoosting", 1.0, hgb))
+
+    total_w = sum(w for _, w, _ in models)
+    models = [(n, w / total_w, m) for n, w, m in models]
+    model_label = (
+        f"Weighted Ensemble ({' + '.join(n for n, _, _ in models)})"
+        if len(models) > 1
+        else models[0][0]
+    )
+
+    bundle = {
+        "type": "ensemble" if len(models) > 1 else "single",
+        "name": model_label,
+        "feature_engineer": fe,
+        "models": models if len(models) > 1 else None,
+        "model": models[0][2] if len(models) == 1 else None,
+        "feature_names": fe.get_feature_names_out().tolist(),
+        "catalog": _build_catalog_from_df(clean_df),
+        "clip_min_lacs": 5.0,
+        "clip_max_lacs": 2500.0,
+    }
+    if bundle["type"] == "ensemble":
+        bundle.pop("model", None)
+    else:
+        bundle.pop("models", None)
+
+    if save_path is not None:
+        try:
+            joblib.dump(bundle, save_path, compress=3)
+        except Exception as exc:
+            logger.warning("Could not cache rebuilt model to disk: %s", exc)
+    return bundle
 
 
-@st.cache_resource(show_spinner=False)
+def _raw_load_model(model_path: Path = MODEL_PATH, allow_rebuild: bool = True) -> Dict[str, Any]:
+    load_err: Optional[Exception] = None
+    if model_path.exists():
+        try:
+            bundle = joblib.load(model_path)
+            if isinstance(bundle, dict) and "feature_engineer" in bundle and "catalog" in bundle:
+                return bundle
+            load_err = ModelLoadError("Invalid model artifact format.")
+        except Exception as exc:
+            load_err = exc
+            logger.warning("Failed loading '%s' (%s: %s). Will attempt self-healing rebuild.", model_path.name, type(exc).__name__, exc)
+    else:
+        load_err = FileNotFoundError(f"Model file '{model_path.name}' not found.")
+
+    if allow_rebuild:
+        try:
+            return _train_runtime_bundle(save_path=model_path)
+        except Exception as rebuild_exc:
+            logger.exception("Fallback model rebuild failed: %s", rebuild_exc)
+            raise ModelLoadError(
+                f"Unable to load or rebuild the trained Indian housing model. "
+                f"Load error: {type(load_err).__name__}: {load_err} | "
+                f"Rebuild error: {type(rebuild_exc).__name__}: {rebuild_exc}"
+            ) from rebuild_exc
+
+    raise ModelLoadError(
+        f"Unable to load the trained Indian housing model ({type(load_err).__name__}: {load_err})."
+    ) from load_err
+
+
+@st.cache_resource(show_spinner="Loading Indian real estate ML model...")
 def load_ml_artifacts() -> Dict[str, Any]:
-    return _raw_load_model(MODEL_PATH)
+    return _raw_load_model(MODEL_PATH, allow_rebuild=True)
 
 
 @st.cache_data(show_spinner=False)
